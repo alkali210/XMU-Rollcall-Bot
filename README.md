@@ -1,3 +1,7 @@
+> [!WARNING]
+> ### 2026-11-26 数字签到失效
+> 在今晚的更新（服务端版本 `v1.79.138692-hotfix-v1-79-eeaa7397`）之后，`GET /api/timetable_rollcalls?course_ids={id}&rollcall_date={date}` 的 `number_code` 现在也为 `null`。
+
 # XMU Rollcall Bot
 
 [English](README-en.md) | **简体中文**
@@ -10,7 +14,7 @@
 
 - 实时监控签到状态，支持设置监控间隔
 - 自动完成签到：
-  - 数字签到：从 API 获取数字码
+  - ~~数字签到：从 API 获取数字码~~
   - 雷达签到：依次尝试保存的经纬度或者手动输入
 - 支持提交签到前按比例或人数等待
 - 支持多账号，并在 SQLite 中加密存储账号信息和会话
