@@ -1,5 +1,6 @@
 import time
 import sys
+import threading
 import requests
 import logging
 from xmulogin import xmulogin
@@ -7,6 +8,7 @@ from . import network, tui
 from rich.live import Live
 from .logging_config import setup_logging
 from .network import REQUEST_TIMEOUT, RETRY_INITIAL_DELAY, RETRY_MAX_DELAY, RETRY_MAX_ATTEMPTS, is_retryable
+from .number_push import NumberPush, clone_session_cookies, has_session_cookies
 from .utils import save_session, load_session, verify_session
 from .rollcall_handler import process_rollcalls
 from .config import load_config, has_saved_session, get_interval, DEFAULT_INTERVAL, get_disable_monitor_retry
@@ -55,9 +57,22 @@ def format_time(seconds):
     else:
         return f"{secs}s"
 
-def monitor_dashboard(name, start_time, query_count):
+def _create_number_push(session, profile=None, wake_event=None):
+    """Create a Socket.IO push listener when the session carries real cookies."""
+    if not has_session_cookies(session):
+        return None
+    expected_student_id = profile.get("id") if isinstance(profile, dict) else None
+    return NumberPush(
+        lambda: clone_session_cookies(session),
+        wake_event=wake_event,
+        expected_student_id=expected_student_id,
+    )
+
+
+def monitor_dashboard(name, start_time, query_count, push_status=None):
     return tui.dashboard(name, time.strftime('%Y-%m-%d %H:%M:%S', time.localtime()),
-                         format_time(int(time.time() - start_time)), query_count, interval)
+                         format_time(int(time.time() - start_time)), query_count, interval,
+                         push_status=push_status)
 
 
 def print_login_status(message, is_success=True):
@@ -94,6 +109,7 @@ def start_monitor(account):
 
     rollcalls_url = f"{network.BASE_URL}/api/radar/rollcalls"
     session = None
+    profile = None
     logger.info("Starting monitor for account id=%s name=%s", ACCOUNT_ID, ACCOUNT_NAME or USERNAME)
     logger.info("Log file: %s", log_file)
 
@@ -139,9 +155,16 @@ def start_monitor(account):
     temp_data = {'rollcalls': []}
     query_count = 0
     start_time = time.time()
+    push_wake = threading.Event()
+    number_push = _create_number_push(session, profile=profile, wake_event=push_wake)
+    if number_push is not None:
+        number_push.start()
+
+    def current_push_status():
+        return number_push.status() if number_push is not None else None
 
     clear_screen()
-    live = Live(monitor_dashboard(ACCOUNT_NAME, start_time, query_count),
+    live = Live(monitor_dashboard(ACCOUNT_NAME, start_time, query_count, current_push_status()),
                 console=tui.console, auto_refresh=False)
     live.start(refresh=True)
     last_display_second = -1
@@ -163,9 +186,14 @@ def start_monitor(account):
                 elapsed = int(current_time - start_time)
                 if not recovering and elapsed != last_display_second:
                     last_display_second = elapsed
-                    live.update(monitor_dashboard(ACCOUNT_NAME, start_time, query_count), refresh=True)
+                    live.update(monitor_dashboard(ACCOUNT_NAME, start_time, query_count, current_push_status()), refresh=True)
 
-                if elapsed > _last_query_time + interval - 1:
+                woke = push_wake.is_set() and not recovering
+                if woke:
+                    push_wake.clear()
+                    logger.info("Waking monitor immediately after number push event")
+
+                if woke or elapsed > _last_query_time + interval - 1:
                     _last_query_time = elapsed
                     response = session.get(rollcalls_url, headers=network.BROWSER_HEADERS, timeout=REQUEST_TIMEOUT)
                     response.raise_for_status()
@@ -175,11 +203,11 @@ def start_monitor(account):
                     if recovering:
                         logger.info("Network recovered; monitoring resumed")
                         clear_screen()
-                        live.update(monitor_dashboard(ACCOUNT_NAME, start_time, query_count))
+                        live.update(monitor_dashboard(ACCOUNT_NAME, start_time, query_count, current_push_status()))
                         live.start(refresh=True)
                         recovering = False
                     else:
-                        live.update(monitor_dashboard(ACCOUNT_NAME, start_time, query_count), refresh=True)
+                        live.update(monitor_dashboard(ACCOUNT_NAME, start_time, query_count, current_push_status()), refresh=True)
 
                     if temp_data != data:
                         if len(data['rollcalls']) > 0:
@@ -190,10 +218,13 @@ def start_monitor(account):
                                 ACCOUNT_NAME or USERNAME,
                                 format_time(int(time.time() - start_time)), query_count, interval,
                             ):
-                                temp_data = process_rollcalls(data, session, account)
+                                if number_push is not None:
+                                    temp_data = process_rollcalls(data, session, account, number_push=number_push)
+                                else:
+                                    temp_data = process_rollcalls(data, session, account)
                                 time.sleep(3)
                             clear_screen()
-                            live.update(monitor_dashboard(ACCOUNT_NAME, start_time, query_count))
+                            live.update(monitor_dashboard(ACCOUNT_NAME, start_time, query_count, current_push_status()))
                             live.start(refresh=True)
                         else:
                             temp_data = data
@@ -238,4 +269,6 @@ def start_monitor(account):
         sys.exit(0)
 
     finally:
+        if number_push is not None:
+            number_push.close()
         live.stop()

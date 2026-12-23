@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import requests
 from . import network, tui
 from .network import REQUEST_TIMEOUT, is_retryable
+from .number_push import is_valid_number_code
 
 logger = logging.getLogger(__name__)
 
@@ -82,33 +83,66 @@ def submit_number_code(in_session, rollcall_id, number_code, started_at=None):
         print(f"Failed to submit number code: {e}\nTime: {t01 - t00:.2f} s.")
         return False
 
-def send_code(in_session, rollcall_id, before_submit=None):
+def send_code(in_session, rollcall_id, before_submit=None, number_push=None, course_id=None):
     print = tui.log_and_print
-    print("Trying number code from API...")
     t00 = time.time()
+    from_push = False
+    number_code = None
+    status = None
+    end_time = None
 
-    number_code, status, end_time, error = get_number_rollcall_info(in_session, rollcall_id)
-    if error:
-        t01 = time.time()
-        print(f"{error}\nTime: {t01 - t00:.2f} s.")
-        return False
+    if number_push is not None:
+        if number_push.is_discarded(rollcall_id, course_id):
+            t01 = time.time()
+            print(f"Number rollcall {rollcall_id} ended or already handled; skipping submission.\nTime: {t01 - t00:.2f} s.")
+            return False
+        push_code = number_push.get_code(rollcall_id, course_id)
+        if is_valid_number_code(push_code):
+            from_push = True
+            number_code = push_code
+            print("Number code obtained from push notification.")
+            print("Number code: ", number_code)
 
-    print("Number code obtained from API.")
-    print("Number code: ", number_code)
-    if status or end_time:
-        logger.info(
-            "Number rollcall API info: rollcall_id=%s status=%s end_time=%s",
-            rollcall_id,
-            status,
-            end_time,
-        )
+    if not from_push:
+        print("Trying number code from API...")
+        number_code, status, end_time, error = get_number_rollcall_info(in_session, rollcall_id)
+        if error:
+            t01 = time.time()
+            print(f"{error}\nTime: {t01 - t00:.2f} s.")
+            return False
+
+        print("Number code obtained from API.")
+        print("Number code: ", number_code)
+        if status or end_time:
+            logger.info(
+                "Number rollcall API info: rollcall_id=%s status=%s end_time=%s",
+                rollcall_id,
+                status,
+                end_time,
+            )
+
     if before_submit is not None and not before_submit(number_code):
         return False
 
-    return submit_number_code(
+    if from_push:
+        if number_push.is_discarded(rollcall_id, course_id):
+            t01 = time.time()
+            print(f"Number rollcall {rollcall_id} stopped while waiting; skipping submission.\nTime: {t01 - t00:.2f} s.")
+            return False
+        latest_code = number_push.get_code(rollcall_id, course_id)
+        if not is_valid_number_code(latest_code):
+            t01 = time.time()
+            print(f"Push number code for rollcall {rollcall_id} expired while waiting; skipping submission.\nTime: {t01 - t00:.2f} s.")
+            return False
+        number_code = latest_code
+
+    submitted = submit_number_code(
         in_session,
         rollcall_id,
         number_code,
         started_at=t00,
     )
+    if submitted and number_push is not None:
+        number_push.discard(rollcall_id, course_id)
+    return submitted
 

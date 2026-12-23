@@ -142,9 +142,9 @@ def wait_for_classmates(session, rollcall_id, settings, number_code=None):
                 print("\nCtrl+P to skip waiting")
                 return True
 
-def process_rollcalls(data, session, account=None):
+def process_rollcalls(data, session, account=None, number_push=None):
     """处理签到数据"""
-    result = handle_rollcalls(data, session, account)
+    result = handle_rollcalls(data, session, account, number_push=number_push)
     return {'rollcalls': []} if False in result else data
 
 def extract_rollcalls(data):
@@ -155,6 +155,7 @@ def extract_rollcalls(data):
         rollcall_count = len(rollcalls)
         for rollcall in rollcalls:
             result.append({
+                'course_id': rollcall.get('course_id'),
                 'course_title': rollcall['course_title'],
                 'created_by_name': rollcall['created_by_name'],
                 'department_name': rollcall['department_name'],
@@ -170,7 +171,7 @@ def extract_rollcalls(data):
         rollcall_count = 0
     return rollcall_count, result
 
-def handle_rollcalls(data, session, account=None):
+def handle_rollcalls(data, session, account=None, number_push=None):
     """处理签到流程"""
     print = tui.log_and_print
     count, rollcalls = extract_rollcalls(data)
@@ -207,7 +208,11 @@ def handle_rollcalls(data, session, account=None):
                     tui.update_rollcall(state="submitting")
                     return True
 
-                if send_code(session, rollcalls[i]['rollcall_id'], before_submit=before_submit):
+                send_kwargs = {"before_submit": before_submit}
+                if number_push is not None:
+                    send_kwargs["number_push"] = number_push
+                    send_kwargs["course_id"] = rollcalls[i].get('course_id')
+                if send_code(session, rollcalls[i]['rollcall_id'], **send_kwargs):
                     answer_status[i] = True
                 elif not wait_timed_out:
                     print("Answering failed.")
@@ -221,6 +226,8 @@ def handle_rollcalls(data, session, account=None):
                     tui.update_rollcall(state="timeout")
             elif rollcalls[i]['status'] == 'on_call_fine':
                 print("Already answered.")
+                if number_push is not None:
+                    number_push.discard(rollcalls[i]['rollcall_id'], rollcalls[i].get('course_id'))
                 answer_status[i] = True
                 tui.update_rollcall(state="already")
             else:
