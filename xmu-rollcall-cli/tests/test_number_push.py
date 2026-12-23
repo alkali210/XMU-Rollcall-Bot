@@ -337,18 +337,15 @@ class NumberPushIntegrationTests(unittest.TestCase):
         self.assertIsNone(push.get_code(42, 7))
         self.assertTrue(push.is_discarded(42, 7))
 
-    def test_send_code_falls_back_to_timetable_api_when_push_has_no_code(self):
+    def test_send_code_returns_false_without_http_fallback_when_push_has_no_code(self):
         push = self.make_push()
         session = Mock()
         session.headers = {}
-        session.put.return_value.status_code = 200
-        with patch.object(verify, "get_number_rollcall_info", return_value=("0123", "ongoing", None, None)) as fallback, patch.object(
-            verify.tui, "log_and_print"
-        ), patch.object(verify.time, "sleep"):
+        with patch.object(verify.tui, "log_and_print"):
             ok = verify.send_code(session, 42, number_push=push, course_id=7)
-        self.assertTrue(ok)
-        fallback.assert_called_once_with(session, 42)
-        self.assertEqual(session.put.call_args.kwargs["json"]["numberCode"], "0123")
+        self.assertFalse(ok)
+        session.get.assert_not_called()
+        session.put.assert_not_called()
 
     def test_stop_event_during_wait_cancels_submission(self):
         push = self.make_push()

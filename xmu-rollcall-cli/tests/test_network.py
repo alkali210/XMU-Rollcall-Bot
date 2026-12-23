@@ -239,10 +239,14 @@ class NetworkTests(unittest.TestCase):
         from test_rollcall_activity import rollcall
 
         data = {"rollcalls": [rollcall()]}
-        with patch.object(rollcall_handler.time, "monotonic", side_effect=lambda: monitor.time.time()), patch.object(
-            verify, "get_number_rollcall_info",
-            side_effect=[("1234", "ongoing", None, None), ("5678", "ongoing", None, None)],
-        ) as code_fetch, patch.object(
+        fake_push = Mock()
+        fake_push.status.return_value = {"namespace_connected": True, "stage": "observing", "retry_seconds": 0}
+        fake_push.is_discarded.return_value = False
+        # Round 1 reads "1234" then times out before submit; Round 2 reads "5678" before and after wait.
+        fake_push.get_code.side_effect = ["1234", "5678", "5678"]
+        with patch.object(monitor, "_create_number_push", return_value=fake_push), patch.object(
+            rollcall_handler.time, "monotonic", side_effect=lambda: monitor.time.time()
+        ), patch.object(
             rollcall_handler, "_fetch_attendance", side_effect=[(0, 20)] * 60 + [(20, 20)]
         ), patch.object(verify, "submit_number_code", return_value=True) as submit:
             code, _, session, handler, _ = self.run_monitor(
@@ -252,7 +256,7 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(session.get.call_count, 3)
         self.assertEqual(handler.call_count, 2)
-        self.assertEqual(code_fetch.call_count, 2)
+        self.assertEqual(fake_push.get_code.call_count, 3)
         submit.assert_called_once()
         self.assertEqual(submit.call_args.args[2], "5678")
 
@@ -318,7 +322,6 @@ class NetworkTests(unittest.TestCase):
 
     def test_api_failures_reach_monitor_without_replaying_submission(self):
         for operation in (
-            lambda s: verify.get_number_rollcall_info(s, 42),
             lambda s: verify.submit_number_code(s, 42, "1234"),
             lambda s: rollcall_handler._fetch_attendance(s, 42),
         ):

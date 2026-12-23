@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from xmu_rollcall import rollcall_handler as handler, verify, tui
+from xmu_rollcall import rollcall_handler as handler, tui
 from test_rollcall_activity import rollcall
 
 
@@ -19,14 +19,17 @@ class WaitTimeoutTests(unittest.TestCase):
                     now[0] += seconds
 
                 session = Mock()
+                push = Mock()
+                push.is_discarded.return_value = False
+                push.get_code.return_value = '0026'
                 with patch.object(handler, 'get_rollcall_settings', return_value={'wait_before_answer': 10}), patch.object(
-                    verify, 'get_number_rollcall_info', return_value=('0026', 'ongoing', None, None)
-                ), patch.object(handler, '_fetch_attendance', return_value=attendance) as fetch, patch.object(
+                    handler, '_fetch_attendance', return_value=attendance
+                ) as fetch, patch.object(
                     handler.time, 'monotonic', side_effect=lambda: now[0]
                 ), patch.object(handler.time, 'sleep', side_effect=sleep), patch.object(
                     tui, 'log_and_print'
                 ) as output, patch.object(tui, 'update_rollcall') as update:
-                    result = handler.process_rollcalls({'rollcalls': [rollcall()]}, session)
+                    result = handler.process_rollcalls({'rollcalls': [rollcall()]}, session, number_push=push)
                 self.assertEqual(result, {'rollcalls': []})
                 self.assertEqual(now[0], 1300)
                 self.assertEqual(sleeps, [5] * 60)
@@ -74,18 +77,19 @@ class WaitTimeoutTests(unittest.TestCase):
         fetch.assert_not_called()
         sleep.assert_not_called()
 
-    def test_api_end_time_does_not_affect_wait_or_submission(self):
-        for end_time in (None, 'invalid-date', '2000-01-01T00:00:00Z'):
-            with self.subTest(end_time=end_time):
-                session = Mock()
-                session.headers = {}
-                session.put.return_value.status_code = 200
-                with patch.object(handler, 'get_rollcall_settings', return_value={'wait_before_answer': 10}), patch.object(
-                    verify, 'get_number_rollcall_info', return_value=('0026', 'ongoing', end_time, None)
-                ), patch.object(handler, '_fetch_attendance', side_effect=[None, (9, 20), (10, 20)]), patch.object(
-                    handler.time, 'monotonic', return_value=1000
-                ), patch.object(handler.time, 'sleep'):
-                    data = {'rollcalls': [rollcall()]}
-                    self.assertEqual(handler.process_rollcalls(data, session), data)
-                session.put.assert_called_once()
-                self.assertEqual(session.put.call_args.kwargs['json']['numberCode'], '0026')
+    def test_wait_reaches_target_and_submits_pushed_code(self):
+        session = Mock()
+        session.headers = {}
+        session.put.return_value.status_code = 200
+        push = Mock()
+        push.is_discarded.return_value = False
+        push.get_code.return_value = '0026'
+        with patch.object(handler, 'get_rollcall_settings', return_value={'wait_before_answer': 10}), patch.object(
+            handler, '_fetch_attendance', side_effect=[None, (9, 20), (10, 20)]
+        ), patch.object(
+            handler.time, 'monotonic', return_value=1000
+        ), patch.object(handler.time, 'sleep'):
+            data = {'rollcalls': [rollcall()]}
+            self.assertEqual(handler.process_rollcalls(data, session, number_push=push), data)
+        session.put.assert_called_once()
+        self.assertEqual(session.put.call_args.kwargs['json']['numberCode'], '0026')

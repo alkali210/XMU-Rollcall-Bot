@@ -14,14 +14,17 @@ class SubmissionShortcutTests(unittest.TestCase):
                     session = Mock()
                     session.headers = {}
                     session.put.return_value.status_code = 200
+                    push = Mock()
+                    push.is_discarded.return_value = False
+                    push.get_code.return_value = '0026'
                     wait = Mock(side_effect=[False, True])
                     with patch.object(handler, 'get_rollcall_settings', return_value={'wait_before_answer': target}), patch.object(
-                        verify, 'get_number_rollcall_info', return_value=('0026', 'ongoing', None, None)
-                    ), patch.object(handler, '_fetch_attendance', return_value=attendance), patch.object(
+                        handler, '_fetch_attendance', return_value=attendance
+                    ), patch.object(
                         tui, 'submission_shortcut', return_value=nullcontext(wait)
                     ), patch.object(verify.time, 'sleep'):
                         data = {'rollcalls': [rollcall()]}
-                        self.assertEqual(handler.process_rollcalls(data, session), data)
+                        self.assertEqual(handler.process_rollcalls(data, session, number_push=push), data)
                     session.put.assert_called_once()
                     self.assertEqual(session.put.call_args.kwargs['json']['numberCode'], '0026')
 
