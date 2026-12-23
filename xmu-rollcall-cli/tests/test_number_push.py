@@ -3,6 +3,7 @@ from contextlib import ExitStack
 from email.utils import formatdate
 import io
 import json
+import os
 import socket
 import ssl
 import threading
@@ -245,9 +246,92 @@ class NumberPushUnitTests(unittest.TestCase):
             self.assertIs(np.ipv4_tls_connect(lambda: False), context.wrap_socket.return_value)
             dns.assert_called_once_with(np.HOST, 443, socket.AF_INET, socket.SOCK_STREAM)
             context.wrap_socket.assert_called_once_with(raw, server_hostname=np.HOST)
-        real_ctx = ssl.create_default_context()
+        real_ctx = np._tls_context()
         self.assertTrue(real_ctx.check_hostname)
         self.assertEqual(real_ctx.verify_mode, ssl.CERT_REQUIRED)
+
+    def test_tls_context_falls_back_to_certifi_when_default_store_empty(self):
+        if np.certifi is None:
+            self.skipTest("certifi unavailable")
+        empty_ctx = MagicMock()
+        empty_ctx.cert_store_stats.return_value = {"x509_ca": 0}
+        with patch.object(np.ssl, "create_default_context", return_value=empty_ctx):
+            self.assertIs(np._tls_context(), empty_ctx)
+        empty_ctx.load_verify_locations.assert_called_once_with(cafile=np.certifi.where())
+
+        fallback_ctx = MagicMock()
+        with patch.object(
+            np.ssl,
+            "create_default_context",
+            side_effect=[FileNotFoundError("missing cert.pem"), fallback_ctx],
+        ) as create_ctx:
+            self.assertIs(np._tls_context(), fallback_ctx)
+        self.assertEqual(create_ctx.call_args_list[1].kwargs, {"cafile": np.certifi.where()})
+
+    def test_attempt_uses_session_proxy_without_raw_ipv4_bypass(self):
+        session = self.provider()
+        profile_resp = MagicMock()
+        profile_resp.status_code = 200
+        profile_resp.headers = {"Content-Type": "application/json"}
+        profile_resp.content = json.dumps({"id": 81, "name": "Test"}).encode("utf-8")
+        ws = MagicMock()
+        ws.getstatus.return_value = 101
+        ws.handshake_response = None
+        packets = iter([
+            '0{"sid":"PRIVATE_SID_TEST"}',
+            f"40{np.NAMESPACE},",
+            self.packet(),
+            "",
+        ])
+        ws.recv.side_effect = lambda: next(packets)
+        self.push._provider = lambda: session
+        clean_keys = [
+            key
+            for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
+            for key in (name, name.upper())
+        ]
+        with patch.dict(os.environ, {}, clear=False), patch.object(
+            session, "get"
+        ) as get_mock, patch.object(
+            np.websocket, "WebSocket", return_value=ws
+        ) as ws_cls, patch.object(np, "ipv4_tls_connect") as tls:
+            for key in clean_keys:
+                os.environ.pop(key, None)
+            os.environ["HTTPS_PROXY"] = "http://proxyuser:PROXY_SECRET_TEST@127.0.0.1:7890"
+            os.environ["NO_PROXY"] = "localhost,127.0.0.1"
+            get_mock.return_value.__enter__.return_value = profile_resp
+            self.push._attempt(self.push._epoch)
+
+        tls.assert_not_called()
+        ssl_ctx = ws_cls.call_args.kwargs["sslopt"]["context"]
+        self.assertTrue(ssl_ctx.check_hostname)
+        self.assertEqual(ssl_ctx.verify_mode, ssl.CERT_REQUIRED)
+        kwargs = ws.connect.call_args.kwargs
+        self.assertNotIn("socket", kwargs)
+        self.assertEqual(kwargs["http_proxy_host"], "127.0.0.1")
+        self.assertEqual(kwargs["http_proxy_port"], 7890)
+        self.assertEqual(kwargs["proxy_type"], "http")
+        self.assertEqual(kwargs["http_proxy_auth"], ("proxyuser", "PROXY_SECRET_TEST"))
+        self.assertEqual(self.push.get_code(42, 7), "0123")
+        self.assertNotIn("PROXY_SECRET_TEST", json.dumps(self.push.status()))
+
+    def test_no_proxy_or_disabled_trust_env_keeps_direct_path(self):
+        session = self.provider()
+        clean_keys = [
+            key
+            for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
+            for key in (name, name.upper())
+        ]
+        with patch.dict(os.environ, {}, clear=False):
+            for key in clean_keys:
+                os.environ.pop(key, None)
+            os.environ["HTTPS_PROXY"] = "http://127.0.0.1:7890"
+            os.environ["NO_PROXY"] = np.HOST
+            self.assertEqual(np._resolve_websocket_proxy(session), {})
+
+            os.environ["NO_PROXY"] = ""
+            session.trust_env = False
+            self.assertEqual(np._resolve_websocket_proxy(session), {})
 
     def fake_transport(self, profile_id=81, status=200):
         session, response, ws = MagicMock(), MagicMock(), MagicMock()

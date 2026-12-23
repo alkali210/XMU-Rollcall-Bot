@@ -19,8 +19,12 @@ import socket
 import ssl
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse, urlsplit
 
+try:
+    import certifi
+except ImportError:  # pragma: no cover
+    certifi = None
 import requests
 import websocket
 
@@ -138,6 +142,74 @@ class ResponseDenied(Exception):
         self.resp_headers = headers or {}
 
 
+def _tls_context() -> ssl.SSLContext:
+    """Build a verified TLS client context with certifi CA fallback."""
+    try:
+        context = ssl.create_default_context()
+    except (OSError, ssl.SSLError):
+        if certifi is None:
+            raise
+        return ssl.create_default_context(cafile=certifi.where())
+    if certifi is not None:
+        try:
+            stats = context.cert_store_stats()
+        except Exception:
+            stats = None
+        if isinstance(stats, dict) and stats.get("x509_ca", 0) == 0:
+            context.load_verify_locations(cafile=certifi.where())
+    return context
+
+
+def _resolve_websocket_proxy(
+    session, url: str = f"{network.BASE_URL}/socket.io/"
+) -> dict:
+    """Return websocket-client proxy kwargs matching *session*'s effective proxy."""
+    merge = getattr(session, "merge_environment_settings", None)
+    if not callable(merge):
+        return {}
+    settings = merge(url, {}, None, True, None)
+    if not isinstance(settings, dict):
+        return {}
+    proxies = settings.get("proxies")
+    if not isinstance(proxies, dict):
+        return {}
+    proxy_url = requests.utils.select_proxy(url, proxies)
+    if not isinstance(proxy_url, str) or not proxy_url.strip():
+        return {}
+    raw = proxy_url.strip()
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    parsed = urlsplit(raw)
+    scheme = (parsed.scheme or "http").lower()
+    host = parsed.hostname
+    if not host:
+        return {}
+    if scheme in {"http", "https"}:
+        proxy_type = "http"
+        default_port = 443 if scheme == "https" else 80
+    elif scheme in {"socks4", "socks4a", "socks5", "socks5h"}:
+        proxy_type = scheme
+        default_port = 1080
+    else:
+        return {}
+    try:
+        port = parsed.port or default_port
+    except ValueError:
+        return {}
+    options: dict = {
+        "http_proxy_host": host,
+        "http_proxy_port": port,
+        "proxy_type": proxy_type,
+        "http_no_proxy": ["\x00"],
+    }
+    if parsed.username is not None:
+        options["http_proxy_auth"] = (
+            unquote(parsed.username),
+            unquote(parsed.password or ""),
+        )
+    return options
+
+
 def ipv4_tls_connect(cancelled, host: str = HOST):
     """Open a verified TLS socket preferring IPv4 for this connection."""
     try:
@@ -158,7 +230,7 @@ def ipv4_tls_connect(cancelled, host: str = HOST):
             if cancelled():
                 raise Reconnect()
             raw.settimeout(5)
-            secured = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
+            secured = _tls_context().wrap_socket(raw, server_hostname=host)
             if cancelled():
                 secured.close()
                 raise Reconnect()
@@ -632,23 +704,32 @@ class NumberPush:
             if not cookies or "\r" in cookies or "\n" in cookies:
                 raise AuthRequired()
 
-            secured = ipv4_tls_connect(lambda: self._cancelled(epoch), host=HOST)
-            connection = websocket.WebSocket()
+            proxy_options = _resolve_websocket_proxy(
+                session, f"{network.BASE_URL}/socket.io/"
+            )
+            if proxy_options:
+                connection = websocket.WebSocket(sslopt={"context": _tls_context()})
+            else:
+                secured = ipv4_tls_connect(lambda: self._cancelled(epoch), host=HOST)
+                connection = websocket.WebSocket()
             with self._lock:
                 self._connection = connection
             if self._cancelled(epoch):
                 raise Reconnect()
 
             connection.settimeout(10)
-            connection.connect(
-                SOCKET_URL,
-                socket=secured,
-                origin=network.BASE_URL,
-                cookie=cookies,
-                header=[f"User-Agent: {ua}"],
-                timeout=10,
-                redirect_limit=0,
-            )
+            connect_kwargs = {
+                "origin": network.BASE_URL,
+                "cookie": cookies,
+                "header": [f"User-Agent: {ua}"],
+                "timeout": 10,
+                "redirect_limit": 0,
+            }
+            if proxy_options:
+                connect_kwargs.update(proxy_options)
+            else:
+                connect_kwargs["socket"] = secured
+            connection.connect(SOCKET_URL, **connect_kwargs)
             secured = None
             if connection.getstatus() != 101:
                 self._deny(connection.getstatus(), connection.getheaders())
