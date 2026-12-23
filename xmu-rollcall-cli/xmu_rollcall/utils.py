@@ -26,7 +26,12 @@ def load_session(sess: requests.Session, account_id: int):
 def verify_session(sess: requests.Session) -> dict:
     """验证session是否有效"""
     try:
-        resp = sess.get(f"{network.BASE_URL}/api/profile", headers=network.USER_AGENT_HEADERS, timeout=REQUEST_TIMEOUT)
+        resp = sess.get(
+            f"{network.BASE_URL}/api/profile",
+            headers=network.USER_AGENT_HEADERS,
+            timeout=REQUEST_TIMEOUT,
+            allow_redirects=False,
+        )
         if resp.status_code not in (401, 403):
             resp.raise_for_status()
         if resp.status_code == 200:
@@ -37,8 +42,7 @@ def verify_session(sess: requests.Session) -> dict:
         # Requests JSONDecodeError is also a RequestException: an invalid
         # profile must allow credential login, not propagate as a network error.
         pass
-    except requests.exceptions.SSLError:
-        # SSL error may occur when start the monitor, even if the connection is stable.
-        # Let it be handled by the caller, and retry with password.
+    except (requests.exceptions.SSLError, requests.TooManyRedirects):
+        # SSL error or redirect loop on stale cookies should fall back to password login.
         pass
     return {}

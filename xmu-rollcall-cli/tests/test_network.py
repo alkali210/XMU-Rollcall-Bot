@@ -289,6 +289,38 @@ class NetworkTests(unittest.TestCase):
                 session.get.return_value = profile
                 self.assertEqual(utils.verify_session(session), {})
 
+    def test_cached_session_redirect_allows_login_without_following(self):
+        for outcome in (response(status=302), requests.TooManyRedirects("Exceeded 30 redirects.")):
+            with self.subTest(outcome=outcome):
+                cached_session = Mock()
+                if isinstance(outcome, BaseException):
+                    cached_session.get.side_effect = outcome
+                else:
+                    cached_session.get.return_value = outcome
+                self.assertEqual(utils.verify_session(cached_session), {})
+                self.assertFalse(cached_session.get.call_args.kwargs["allow_redirects"])
+
+                fresh_session = Mock()
+                fresh_session.get.side_effect = KeyboardInterrupt()
+                with ExitStack() as stack:
+                    for name, value in {
+                        "setup_logging": None, "_load_monitor_settings": (10, False),
+                        "has_saved_session": True, "load_session": True,
+                        "clear_screen": None,
+                    }.items():
+                        stack.enter_context(patch.object(monitor, name, return_value=value))
+                    stack.enter_context(patch.object(monitor.requests, "Session", return_value=cached_session))
+                    stack.enter_context(patch.object(monitor.time, "sleep"))
+                    stack.enter_context(patch.object(monitor, "Live"))
+                    stack.enter_context(patch.object(monitor.tui, "console", Console(file=io.StringIO())))
+                    login = stack.enter_context(patch.object(monitor, "xmulogin", return_value=fresh_session))
+                    save = stack.enter_context(patch.object(monitor, "save_session"))
+                    with self.assertRaises(SystemExit) as stopped:
+                        monitor.start_monitor({"id": 1, "username": "test", "password": "unused"})
+                self.assertEqual(stopped.exception.code, 0)
+                login.assert_called_once_with(type=3, username="test", password="unused")
+                save.assert_called_once_with(fresh_session, 1)
+
     def test_startup_bom_profile_falls_back_to_credentials(self):
         profile = requests.Response()
         profile.status_code = 200
