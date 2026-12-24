@@ -7,7 +7,7 @@ import requests
 from rich.cells import cell_len
 from rich.console import Console
 
-from xmu_rollcall import rollcall_handler as handler, tui, verify
+from xmu_rollcall import rollcall_handler as handler, tui
 from xmu_rollcall import config
 
 
@@ -31,6 +31,9 @@ class RollcallActivityTests(unittest.TestCase):
         session = Mock()
         session.headers = {}
         session.put.return_value.status_code = 200
+        push = Mock()
+        push.is_discarded.return_value = False
+        push.get_code.return_value = "0026"
         snapshots = []
         with tui.rollcall_activity("同学", "1m", 12, 10) as view:
             update = view.update
@@ -42,9 +45,9 @@ class RollcallActivityTests(unittest.TestCase):
             with patch.object(view, "update", side_effect=capture), patch.object(
                 handler, "get_rollcall_settings", return_value={"wait_before_answer": "30%"}
             ), patch.object(handler, "_fetch_attendance", side_effect=[None, (7, 60), (18, 60)]), patch.object(
-                verify, "get_number_rollcall_info", return_value=("0026", "ongoing", "2099-01-01T00:00:00Z", None)
-            ), patch.object(handler.time, "sleep"), patch("builtins.print") as plain:
-                result = handler.process_rollcalls({"rollcalls": [rollcall()]}, session)
+                handler.time, "sleep"
+            ), patch("builtins.print") as plain:
+                result = handler.process_rollcalls({"rollcalls": [rollcall()]}, session, number_push=push)
                 plain.assert_not_called()
         self.assertEqual(len(result["rollcalls"]), 1)
         self.assertEqual(session.put.call_args.kwargs["json"]["numberCode"], "0026")

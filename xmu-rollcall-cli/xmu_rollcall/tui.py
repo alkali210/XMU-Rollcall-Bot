@@ -309,13 +309,34 @@ def gradient_text(value):
     return text
 
 
-def dashboard(name, local_time, runtime, queries, interval):
+def _format_push_status(push_status):
+    if not isinstance(push_status, dict):
+        return None
+    if push_status.get("namespace_connected"):
+        return "Number push: Observing", "green"
+    if push_status.get("auth_refresh_required"):
+        return "Number push: Auth required", "red"
+    stage = push_status.get("stage")
+    if stage in {"forbidden", "rate_limited", "network_backoff"}:
+        retry_seconds = push_status.get("retry_seconds", 0)
+        return f"Number push: Retry in {retry_seconds}s", "yellow"
+    if stage in {"validating_profile", "connecting_socket", "joining_namespace", "refreshing_session"}:
+        return "Number push: Connecting…", "yellow"
+    return "Number push: Standby", "dim"
+
+
+def dashboard(name, local_time, runtime, queries, interval, push_status=None):
     hour = time.localtime().tm_hour
     greeting = "Good morning" if 5 <= hour < 12 else "Good afternoon" if 12 <= hour < 18 else "Good evening"
     status = menu_rows([("Current time", local_time), ("Running time", runtime),
                         ("Queries", str(queries))], key_style="magenta")
     monitor = Text("● Active", style="bold green")
     monitor.append(f"\n\nMonitoring for new rollcalls\nChecking every {interval} second(s)", style="default")
+    formatted_push = _format_push_status(push_status)
+    if formatted_push is not None:
+        push_label, push_style = formatted_push
+        monitor.append("\n")
+        monitor.append(push_label, style=push_style)
     credits = gradient_text("XMU-Rollcall-Bot @ KrsMt\n")
     repository = Text("Repository: https://github.com/alkali210/XMU-Rollcall-Bot",
                       style="grey62", justify="center")
