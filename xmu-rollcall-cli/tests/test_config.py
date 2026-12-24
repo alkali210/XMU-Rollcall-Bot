@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from click.testing import CliRunner
-from xmu_rollcall import config, secure_store
+from xmu_rollcall import config, monitor, secure_store
 from xmu_rollcall.cli import cli
 
 
@@ -14,8 +14,10 @@ class ConfigTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.directory = Path(self.temp.name)
         self.old_paths = secure_store._paths()
-        self.patches = [patch.object(config, "CONFIG_DIR", self.directory),
-                        patch.object(config, "CONFIG_FILE", self.directory / "config.json")]
+        self.patches = [
+            patch.object(config, "CONFIG_DIR", self.directory),
+            patch.object(config, "CONFIG_FILE", self.directory / "config.json"),
+        ]
         for item in self.patches:
             item.start()
         secure_store.configure(self.directory)
@@ -28,14 +30,12 @@ class ConfigTests(unittest.TestCase):
         self.temp.cleanup()
 
     def seed(self, legacy=False):
-        secure_store.upsert_account({"id": 1, "name": "Test", "username": "student",
-                                     "password": "secret"})
+        secure_store.upsert_account({"id": 1, "name": "Test", "username": "student", "password": "secret"})
         secure_store.save_session(1, {"token": "session-secret"})
         if legacy:
             with secure_store._connect() as conn:
                 conn.execute("ALTER TABLE accounts ADD COLUMN rollcall_settings TEXT NOT NULL DEFAULT '{}'")
-                conn.execute('UPDATE accounts SET rollcall_settings = ?',
-                             (json.dumps({"wait_before_answer": 7}),))
+                conn.execute("UPDATE accounts SET rollcall_settings = ?", (json.dumps({"wait_before_answer": 7}),))
 
     def test_migration_preserves_secrets_and_session(self):
         self.seed(legacy=True)
@@ -50,8 +50,10 @@ class ConfigTests(unittest.TestCase):
 
     def test_manual_settings_override_database(self):
         self.seed(legacy=True)
-        config.CONFIG_FILE.write_text(json.dumps({"interval": 15, "current_account_id": 1,
-            "accounts": [{"id": 1, "rollcall_settings": {"wait_before_answer": False}}]}))
+        config.CONFIG_FILE.write_text(json.dumps({
+            "interval": 15, "current_account_id": 1,
+            "accounts": [{"id": 1, "rollcall_settings": {"wait_before_answer": False}}],
+        }))
         loaded = config.load_config()
         self.assertIs(loaded["accounts"][0]["rollcall_settings"]["wait_before_answer"], False)
         self.assertEqual(config.get_interval(loaded), 15)
@@ -91,43 +93,32 @@ class ConfigTests(unittest.TestCase):
         config.save_config(loaded)
         observed = []
 
-        def observe_start(account):
-            observed.append((account, config.load_config()))
-
         with patch("xmu_rollcall.cli.setup_logging"), patch(
-            "xmu_rollcall.cli.start_monitor", side_effect=observe_start
+            "xmu_rollcall.cli.start_monitor", side_effect=lambda acct: observed.append((acct, config.load_config()))
         ):
             runner = CliRunner()
-            switched = runner.invoke(cli, ["switch"], input="2\n")
-            self.assertEqual(switched.exit_code, 0, switched.output)
-            started = runner.invoke(cli, ["start"])
-            self.assertEqual(started.exit_code, 0, started.output)
-
+            self.assertEqual(runner.invoke(cli, ["switch"], input="2\n").exit_code, 0)
+            self.assertEqual(runner.invoke(cli, ["start"]).exit_code, 0)
             loaded = config.load_config()
             config.set_current_account(loaded, 1)
             config.save_config(loaded)
             direct = runner.invoke(cli, ["start", "--id", "2"])
             self.assertEqual(direct.exit_code, 0, direct.output)
             self.assertEqual(observed[1], observed[0])
-            self.assertEqual(observed[1][0]["id"], 2)
-            self.assertEqual(observed[1][1]["current_account_id"], 2)
-
-            subsequent = runner.invoke(cli, ["start"])
-            self.assertEqual(subsequent.exit_code, 0, subsequent.output)
+            self.assertEqual((observed[1][0]["id"], observed[1][1]["current_account_id"]), (2, 2))
+            self.assertEqual(runner.invoke(cli, ["start"]).exit_code, 0)
             self.assertEqual(observed[2], observed[1])
 
     def test_start_invalid_id_preserves_current_account(self):
         self.seed()
         before = config.load_config()
-        with patch("xmu_rollcall.cli.setup_logging"), patch(
-            "xmu_rollcall.cli.start_monitor"
-        ) as monitor:
+        with patch("xmu_rollcall.cli.setup_logging"), patch("xmu_rollcall.cli.start_monitor") as start_monitor:
             for account_id in ("99", "0", "-1", "invalid"):
                 with self.subTest(account_id=account_id):
                     result = CliRunner().invoke(cli, ["start", "--id", account_id])
                     self.assertNotEqual(result.exit_code, 0)
                     self.assertEqual(config.load_config(), before)
-            monitor.assert_not_called()
+            start_monitor.assert_not_called()
 
     def test_interval_menu_validates_and_persists(self):
         with patch("xmu_rollcall.cli.setup_logging"):
@@ -135,39 +126,37 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual(config.load_config()["interval"], 2.5)
 
-    def test_monitor_retry_default_and_menu_persistence(self):
+    def test_monitor_retry_default_menu_persistence_and_loader(self):
         self.assertIs(config.load_config()["disable_monitor_retry"], False)
-        for value in ("true", "false"):
+        for expected in (True, False):
             with patch("xmu_rollcall.cli.setup_logging"):
                 result = CliRunner().invoke(cli, ["config"], input="r\n")
             self.assertEqual(result.exit_code, 0, result.output)
-            self.assertIs(config.load_config()["disable_monitor_retry"], value == "true")
-            self.assertIs(json.loads(config.CONFIG_FILE.read_text())["disable_monitor_retry"], value == "true")
+            self.assertIs(config.load_config()["disable_monitor_retry"], expected)
+            self.assertIs(json.loads(config.CONFIG_FILE.read_text())["disable_monitor_retry"], expected)
+            self.assertEqual(monitor._load_monitor_settings(), (60, expected))
 
-    def test_invalid_monitor_retry_setting_defaults_to_false(self):
-        for value in (None, "true", "false", 1, [], {}):
-            self.assertIs(config.get_disable_monitor_retry({"disable_monitor_retry": value}), False)
-
-    def test_wait_menu_saves_only_public_settings(self):
+    def test_wait_menu_saves_count_and_percentage_without_touching_secrets(self):
         self.seed()
-        with patch("xmu_rollcall.cli.setup_logging"):
-            result = CliRunner().invoke(cli, ["config"], input="s\n1\n4\n")
-        self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(config.load_config()["accounts"][0]["rollcall_settings"]["wait_before_answer"], 4)
-        self.assertEqual(secure_store.list_accounts()[0]["rollcall_settings"], {})
-        self.assertEqual(secure_store.load_session(1), {"token": "session-secret"})
+        for raw, expected, output_hint in (("4", 4, None), ("20%", "20.0%", "20.0% of students")):
+            with self.subTest(raw=raw), patch("xmu_rollcall.cli.setup_logging"):
+                result = CliRunner().invoke(cli, ["config"], input=f"s\n1\n{raw}\n")
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertEqual(config.load_config()["accounts"][0]["rollcall_settings"]["wait_before_answer"], expected)
+            if output_hint:
+                self.assertIn(output_hint, result.output)
+            self.assertEqual(secure_store.list_accounts()[0]["rollcall_settings"], {})
+            self.assertEqual(secure_store.load_session(1), {"token": "session-secret"})
 
-    def test_invalid_intervals_use_default(self):
+    def test_config_normalization_and_invalid_defaults(self):
         for value in (None, True, 0, -1, "bad", "nan", "inf"):
             self.assertEqual(config.get_interval({"interval": value}), 60)
-
-    def test_percentage_menu_round_trip(self):
-        self.seed()
-        with patch("xmu_rollcall.cli.setup_logging"):
-            result = CliRunner().invoke(cli, ["config"], input="s\n1\n20%\n")
-        self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(config.load_config()["accounts"][0]["rollcall_settings"]["wait_before_answer"], "20.0%")
-        self.assertIn("20.0% of students", result.output)
+        for value in (None, "true", "false", 1, [], {}):
+            self.assertIs(config.get_disable_monitor_retry({"disable_monitor_retry": value}), False)
+        for value in ("20%", " 12.5% ", "100%"):
+            self.assertTrue(config.normalize_rollcall_settings({"wait_before_answer": value})["wait_before_answer"].endswith("%"))
+        for value in ("0%", "-1%", "101%", "nan%", "inf%", "invalid%"):
+            self.assertIs(config.normalize_rollcall_settings({"wait_before_answer": value})["wait_before_answer"], False)
 
 
 if __name__ == "__main__":
