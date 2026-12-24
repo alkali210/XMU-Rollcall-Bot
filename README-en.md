@@ -10,8 +10,7 @@ Automatic Check-In Program for XMU(Tronclass), **Intended for educational and re
 
 - Monitor rollcall status in real-time
 - Perform rollcall automatically:
-  - Number rollcall: get number code from API
-    The timetable API is queried using the rollcall's UTC date, avoiding date mismatches before 08:00 Beijing time.
+  - Number rollcall: receive 4-digit codes via real-time Socket.IO push notifications (monitoring must already be running when the rollcall starts)
   - Radar rollcall: try saved coordinates in order, then prompt for a manual location if all fail
 - Supports waiting until a certain number of classmates have checked in before submitting
 - Supports multiple accounts, stores encrypted account informations and sessions in sqlite
@@ -77,7 +76,7 @@ xmu-rollcall radar --latitude <lat> --longitude <lon> [--account-id <id>] [--rol
 - `--account-id`: Specifies an account; if omitted, the currently selected account is used
 - `--rollcall-id`: If omitted, the data is submitted to the active radar check-in for the current account; if no match is found, an exception is thrown
 
-`refresh` clears the current account's saved login session; the next monitoring run logs in again. The monitor shows the current time, uptime, query count, and polling interval. Pressing `Ctrl+C` clears the screen and displays exit statistics.
+`refresh` clears the current account's saved login session; the next monitoring run logs in again. The monitor shows the current time, uptime, query count, polling interval, and number push connection status. Pressing `Ctrl+C` clears the screen and displays exit statistics.
 
 Logs are stored as `xmu_rollcall.log` in the configuration directory.
 
@@ -143,7 +142,7 @@ These settings live in the `accounts` list in `config.json`, matched to the acco
 
 For percentage waiting, enter `20%` in the `s` menu or set `"wait_before_answer": "20%"` in JSON. Percentages must be greater than 0% and at most 100%; decimals are supported. The denominator is the number of students returned by the API, and the required count rounds up (20% of 6 requires 2). Only `rollcall_status == "on_call_fine"` counts as signed. Missing, empty, or malformed lists keep waiting. New accounts and missing settings default to `10%`; existing explicit settings are preserved.
 
-Number and radar rollcalls use the same waiting logic. Each round lasts up to five minutes, checking attendance every five seconds. Reaching the target triggers submission; a timeout skips submission and returns to monitoring to query the current rollcall status. If the rollcall is still active, a new wait round starts (number rollcalls fetch the code again).
+Number and radar rollcalls use the same waiting logic. Each round lasts up to five minutes, checking attendance every five seconds. Reaching the target triggers submission; a timeout skips submission and returns to monitoring to query the current rollcall status. If the rollcall is still active, a new wait round starts (number rollcalls reuse the cached push code while it remains active and cancel submission if the rollcall is stopped).
 
 While waiting, press **Ctrl+P** to skip the current wait and submit the fetched number code or start trying radar locations, without changing your wait settings. This shortcut requires an interactive terminal; if an attendance request is in progress, submission follows when that request returns.
 
