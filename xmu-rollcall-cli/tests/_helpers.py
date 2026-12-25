@@ -53,6 +53,20 @@ def make_authenticated_push(provider=None, student_id="81", **kwargs):
     return push
 
 
+def make_fake_push(code="0026", *, discarded=False, status=None):
+    push = Mock()
+    push.status.return_value = (
+        {"namespace_connected": True, "stage": "observing", "retry_seconds": 0}
+        if status is None else dict(status)
+    )
+    push.is_discarded.return_value = discarded
+    if isinstance(code, list):
+        push.get_code.side_effect = code
+    else:
+        push.get_code.return_value = code
+    return push
+
+
 @contextmanager
 def clean_proxy_env(overrides=None):
     with patch.dict(os.environ, {}, clear=False):

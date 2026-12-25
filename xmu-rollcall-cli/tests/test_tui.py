@@ -141,6 +141,30 @@ class TerminalTests(unittest.TestCase):
                 with self.assertRaises(KeyboardInterrupt):
                     wait(5)
 
+    def test_unix_shortcut_handles_ctrl_p_ctrl_c_and_restores_termios(self):
+        for raw_byte, expected in ((b"\x10", True), (b"x", False), (b"\x03", KeyboardInterrupt)):
+            with self.subTest(raw_byte=raw_byte):
+                fake_termios = Mock(TCSADRAIN=1)
+                fake_termios.tcgetattr.return_value = ["saved-attrs"]
+                fake_tty = Mock()
+                fake_select = Mock()
+                pending = [raw_byte]
+                fake_select.select.side_effect = lambda r, w, x, t: (r if pending else [], [], [])
+                with patch.object(tui.sys.stdin, "isatty", return_value=True), \
+                     patch.object(tui.sys.stdin, "fileno", return_value=0), \
+                     patch.object(tui.os, "name", "posix"), \
+                     patch.object(tui.os, "read", side_effect=lambda fd, n: pending.pop(0)), \
+                     patch.dict("sys.modules", termios=fake_termios, tty=fake_tty, select=fake_select):
+                    if expected is KeyboardInterrupt:
+                        with self.assertRaises(KeyboardInterrupt):
+                            with tui.submission_shortcut() as wait:
+                                wait(0)
+                    else:
+                        with tui.submission_shortcut() as wait:
+                            self.assertEqual(wait(0), expected)
+                fake_tty.setcbreak.assert_called_once_with(0)
+                fake_termios.tcsetattr.assert_called_once_with(0, fake_termios.TCSADRAIN, ["saved-attrs"])
+
 
 if __name__ == "__main__":
     unittest.main()

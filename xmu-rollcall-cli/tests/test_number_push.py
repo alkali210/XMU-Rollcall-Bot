@@ -1,20 +1,23 @@
 """Offline tests for Socket.IO number-rollcall push listener and monitor integration."""
 
+import contextlib
 from email.utils import formatdate
+import io
 import json
 import socket
 import ssl
+import sys
 import threading
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 import requests
 
-from xmu_rollcall import number_push as np, rollcall_handler as handler, verify
+from xmu_rollcall import monitor, number_push as np, rollcall_handler as handler, verify
 try:
-    from tests._helpers import clean_proxy_env, make_authenticated_push, make_response, rollcall, run_monitor
+    from tests._helpers import clean_proxy_env, make_authenticated_push, make_fake_push, make_response, rollcall, run_monitor
 except ImportError:
-    from _helpers import clean_proxy_env, make_authenticated_push, make_response, rollcall, run_monitor
+    from _helpers import clean_proxy_env, make_authenticated_push, make_fake_push, make_response, rollcall, run_monitor
 
 
 class NumberPushUnitTests(unittest.TestCase):
@@ -59,6 +62,8 @@ class NumberPushUnitTests(unittest.TestCase):
         self.assertEqual(self.push.get_code("42", "7"), "0123")
         self.assertEqual(self.push.get_code(42), "0123")
         self.assertIsNone(self.push.get_code(42, 8))
+        self.assertIsNone(self.push.get_code(42, 0))
+        self.assertIsNone(self.push.get_code(42, ""))
         self.assertIsNone(self.push.get_code(43, 7))
         self.assertTrue(self.wake.is_set())
 
@@ -327,6 +332,58 @@ class NumberPushUnitTests(unittest.TestCase):
         fresh_provider.assert_called_once()
         self.assertEqual(self.push.get_code(42, 7), "0123")
 
+    def test_heartbeat_timeout_sends_namespace_leave_and_backs_off(self):
+        session, _, ws = self.fake_transport(profile_id=81)
+        step = [0]
+
+        def recv():
+            step[0] += 1
+            if step[0] == 1:
+                return '0{"pingInterval":25000,"pingTimeout":20000}'
+            if step[0] == 2:
+                return f"40{np.NAMESPACE},"
+            self.mono += 60
+            raise np.websocket.WebSocketTimeoutException("idle")
+
+        ws.recv.side_effect = recv
+        self.push._provider = lambda: session
+        with patch.object(np.websocket, "WebSocket", return_value=ws), patch.object(
+            np, "ipv4_tls_connect", return_value=MagicMock()
+        ):
+            self.push._attempt(self.push._epoch)
+
+        self.assertEqual(self.push.status()["last_error_type"], "TimeoutError")
+        self.assertEqual(self.push.status()["retry_seconds"], 30)
+        sent = [call.args[0] for call in ws.send.call_args_list]
+        self.assertEqual(sent, [f"40{np.NAMESPACE},", f"41{np.NAMESPACE},"])
+        ws.close.assert_called_once_with(timeout=1)
+
+    def test_background_thread_start_abort_on_close_and_restart_guard(self):
+        session, _, ws = self.fake_transport(profile_id=81)
+        entered, aborted = threading.Event(), threading.Event()
+
+        def blocking_recv():
+            entered.set()
+            aborted.wait(2)
+            raise np.ClosedConnection()
+
+        ws.recv.side_effect = blocking_recv
+        ws.abort.side_effect = aborted.set
+        self.push._provider = lambda: session
+        with patch.object(np.websocket, "WebSocket", return_value=ws), patch.object(
+            np, "ipv4_tls_connect", return_value=MagicMock()
+        ):
+            self.push.start()
+            self.push.start()  # idempotent while running
+            self.assertTrue(entered.wait(2))
+            self.assertTrue(self.push.status()["running"])
+            self.push.close()
+        ws.abort.assert_called()
+        self.assertFalse(self.push.status()["running"])
+        self.assertEqual(self.push.status()["stage"], "stopped")
+        with self.assertRaises(RuntimeError):
+            self.push.start()
+
 
 class NumberPushIntegrationTests(unittest.TestCase):
     def seeded_push(self, rollcall_id=42, course_id=7, code="0026"):
@@ -381,10 +438,9 @@ class NumberPushIntegrationTests(unittest.TestCase):
         self.assertTrue(push.is_discarded(42, 7))
 
     def test_monitor_starts_wakes_and_closes_number_push(self):
-        fake_push, captured_wake, sleep_calls = Mock(), {}, 0
-        fake_push.status.return_value = {"namespace_connected": True, "stage": "observing", "retry_seconds": 0}
+        fake_push, captured_wake, sleep_calls = make_fake_push(), {}, 0
 
-        def make_fake_push(sess, profile=None, wake_event=None):
+        def make_fake_push_cb(sess, profile=None, wake_event=None):
             captured_wake["event"] = wake_event
             return fake_push
 
@@ -398,7 +454,7 @@ class NumberPushIntegrationTests(unittest.TestCase):
             self,
             [make_response({"rollcalls": []}), make_response({"rollcalls": [rollcall()]}), KeyboardInterrupt()],
             interval=60, verify_session={"id": 81, "name": "Test"},
-            number_push=make_fake_push, sleep_side_effect=fake_sleep,
+            number_push=make_fake_push_cb, sleep_side_effect=fake_sleep,
             process=lambda *args, **kwargs: {"rollcalls": []},
         )
         self.assertEqual((res.code, res.session.get.call_count), (0, 3))
@@ -407,34 +463,50 @@ class NumberPushIntegrationTests(unittest.TestCase):
         res.handler.assert_called_once()
         self.assertIs(res.handler.call_args.kwargs["number_push"], fake_push)
 
+    def test_wait_timeout_requeries_same_rollcall_and_fetches_a_fresh_code(self):
+        data = {"rollcalls": [rollcall()]}
+        # Round 1 reads "1234" then times out before submit; Round 2 reads "5678" before and after wait.
+        fake_push = make_fake_push(code=["1234", "5678", "5678"])
+        with patch.object(handler.time, "monotonic", side_effect=lambda: monitor.time.time()), \
+             patch.object(handler, "_fetch_attendance", side_effect=[(0, 20)] * 60 + [(20, 20)]), \
+             patch.object(handler.tui, "log_and_print"), \
+             patch.object(verify, "submit_number_code", return_value=True) as submit:
+            res = run_monitor(
+                self, [make_response(data), make_response(data), KeyboardInterrupt()],
+                process=handler.process_rollcalls, number_push=fake_push,
+            )
+        self.assertEqual((res.code, res.session.get.call_count, res.handler.call_count, fake_push.get_code.call_count), (0, 3, 2, 3))
+        submit.assert_called_once()
+        self.assertEqual(submit.call_args.args[2], "5678")
+
+    def _auth_refresh_push(self):
+        state, captured = {"required": True}, {}
+        push = Mock()
+        push.status.side_effect = lambda: (
+            {"namespace_connected": False, "auth_refresh_required": True, "stage": "waiting_session_refresh", "retry_seconds": 0}
+            if state["required"]
+            else {"namespace_connected": True, "auth_refresh_required": False, "stage": "observing", "retry_seconds": 0}
+        )
+
+        def on_refresh(**kwargs):
+            state["required"] = False
+            captured.update(kwargs)
+
+        push.refresh_session.side_effect = on_refresh
+        return push, captured
+
     def test_monitor_refreshes_session_when_push_requires_auth(self):
         stale_session = Mock()
         fresh_session = Mock()
         fresh_session.cookies = requests.cookies.RequestsCookieJar()
         fresh_session.cookies.set("session", "FRESH_COOKIE", domain=np.HOST)
         fresh_session.get.side_effect = [make_response({"rollcalls": []}), KeyboardInterrupt()]
-
-        auth_state, captured = {"required": True}, {}
-        fake_push = Mock()
-        fake_push.status.side_effect = lambda: (
-            {"namespace_connected": False, "auth_refresh_required": True, "stage": "waiting_session_refresh", "retry_seconds": 0}
-            if auth_state["required"]
-            else {"namespace_connected": True, "auth_refresh_required": False, "stage": "observing", "retry_seconds": 0}
-        )
-
-        def on_refresh(**kwargs):
-            auth_state["required"] = False
-            captured["provider"] = kwargs["session_provider"]
-
-        fake_push.refresh_session.side_effect = on_refresh
+        fake_push, captured = self._auth_refresh_push()
 
         res = run_monitor(
-            self,
-            session=stale_session,
-            interval=10,
+            self, session=stale_session, interval=10,
             verify_session={"id": 81, "name": "Test"},
-            xmulogin=fresh_session,
-            number_push=fake_push,
+            xmulogin=fresh_session, number_push=fake_push,
         )
         self.assertEqual(res.code, 0)
         res.login.assert_called_once_with(type=3, username="test", password="unused")
@@ -443,30 +515,19 @@ class NumberPushIntegrationTests(unittest.TestCase):
         stale_session.get.assert_not_called()
         self.assertEqual(fresh_session.get.call_count, 2)
         fake_push.refresh_session.assert_called_once()
-        cloned = captured["provider"]()
+        cloned = captured["session_provider"]()
         self.assertEqual(cloned.cookies.get("session"), "FRESH_COOKIE")
         cloned.close()
 
     def test_monitor_respects_cooldown_when_push_session_refresh_fails(self):
-        from xmu_rollcall import monitor
-
         initial_session = Mock()
         initial_session.get.return_value = make_response({"rollcalls": []})
         fresh_session = Mock()
         fresh_session.cookies = requests.cookies.RequestsCookieJar()
         fresh_session.cookies.set("session", "RECOVERED_COOKIE", domain=np.HOST)
+        fake_push, _ = self._auth_refresh_push()
 
-        auth_state = {"required": True}
-        fake_push = Mock()
-        fake_push.status.side_effect = lambda: (
-            {"namespace_connected": False, "auth_refresh_required": True, "stage": "waiting_session_refresh", "retry_seconds": 0}
-            if auth_state["required"]
-            else {"namespace_connected": True, "auth_refresh_required": False, "stage": "observing", "retry_seconds": 0}
-        )
-        fake_push.refresh_session.side_effect = lambda **_: auth_state.__setitem__("required", False)
-
-        login_calls = []
-        counts_per_tick = []
+        login_calls, counts_per_tick = [], []
 
         def fake_login(**kwargs):
             login_calls.append(kwargs)
@@ -484,28 +545,18 @@ class NumberPushIntegrationTests(unittest.TestCase):
              patch.object(monitor, "xmulogin", side_effect=fake_login), \
              patch.object(monitor, "save_session") as save_mock:
             res = run_monitor(
-                self,
-                session=initial_session,
-                interval=60,
+                self, session=initial_session, interval=60,
                 verify_session={"id": 81, "name": "Test"},
-                number_push=fake_push,
-                sleep_side_effect=step_sleep,
+                number_push=fake_push, sleep_side_effect=step_sleep,
             )
 
         self.assertEqual(res.code, 0)
-        # Tick 1 fails login; ticks 2-3 (+0.1s, +0.2s) stay in cooldown; tick 4 (+0.3s) retries and recovers.
-        self.assertEqual(counts_per_tick, [0, 1, 1, 1, 2])
-        self.assertEqual(len(login_calls), 2)
+        self.assertEqual((counts_per_tick, len(login_calls)), ([0, 1, 1, 1, 2], 2))
         save_mock.assert_called_once_with(fresh_session, 1)
         fake_push.refresh_session.assert_called_once()
         initial_session.close.assert_called_once()
 
     def test_refresh_push_session_captures_and_sanitizes_xmulogin_output(self):
-        import contextlib
-        import io
-        import sys
-        from xmu_rollcall import monitor
-
         account = {"id": 1, "username": "20260001", "password": "SUPER_SECRET_PASSWORD"}
         current_session, fake_push = Mock(), Mock()
 

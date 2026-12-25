@@ -162,24 +162,6 @@ class NetworkTests(unittest.TestCase):
         )
         self.assertEqual((res.code, res.live.start.call_count), (0, 2))
 
-    def test_wait_timeout_requeries_same_rollcall_and_fetches_a_fresh_code(self):
-        data = {"rollcalls": [rollcall()]}
-        fake_push = Mock()
-        fake_push.status.return_value = {"namespace_connected": True, "stage": "observing", "retry_seconds": 0}
-        fake_push.is_discarded.return_value = False
-        # Round 1 reads "1234" then times out before submit; Round 2 reads "5678" before and after wait.
-        fake_push.get_code.side_effect = ["1234", "5678", "5678"]
-        with patch.object(rollcall_handler.time, "monotonic", side_effect=lambda: monitor.time.time()), patch.object(
-            rollcall_handler, "_fetch_attendance", side_effect=[(0, 20)] * 60 + [(20, 20)]
-        ), patch.object(verify, "submit_number_code", return_value=True) as submit:
-            res = run_monitor(
-                self, [make_response(data), make_response(data), KeyboardInterrupt()],
-                process=rollcall_handler.process_rollcalls, number_push=fake_push,
-            )
-        self.assertEqual((res.code, res.session.get.call_count, res.handler.call_count, fake_push.get_code.call_count), (0, 3, 2, 3))
-        submit.assert_called_once()
-        self.assertEqual(submit.call_args.args[2], "5678")
-
     def test_verify_session_expiration_and_error_handling(self):
         session = Mock()
         session.get.side_effect = requests.Timeout()

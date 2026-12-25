@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -157,6 +158,52 @@ class ConfigTests(unittest.TestCase):
             self.assertTrue(config.normalize_rollcall_settings({"wait_before_answer": value})["wait_before_answer"].endswith("%"))
         for value in ("0%", "-1%", "101%", "nan%", "inf%", "invalid%"):
             self.assertIs(config.normalize_rollcall_settings({"wait_before_answer": value})["wait_before_answer"], False)
+
+
+class SecureStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.directory = Path(self.temp.name)
+        self.old_paths = secure_store._paths()
+        secure_store.configure(self.directory)
+        self.addCleanup(self.cleanup)
+
+    def cleanup(self):
+        secure_store.configure(self.old_paths[0])
+        self.temp.cleanup()
+
+    def test_encryption_roundtrip_master_key_and_session_lifecycle(self):
+        with patch.dict(os.environ, {"XMU_ROLLCALL_MASTER_KEY": "unit-test-master-key"}, clear=False):
+            secure_store.upsert_account({"id": 1, "name": "Alice", "username": "u1", "password": "p1"})
+            self.assertFalse(secure_store.has_session(1))
+            secure_store.save_session(1, {"sid": "cookie-1"})
+            self.assertTrue(secure_store.has_session(1))
+            self.assertEqual(secure_store.load_session(1), {"sid": "cookie-1"})
+            self.assertFalse((self.directory / "secret.key").exists())
+
+            # Different master key cannot decrypt stored secrets or session.
+            with patch.dict(os.environ, {"XMU_ROLLCALL_MASTER_KEY": "wrong-key"}, clear=False):
+                self.assertIsNone(secure_store.load_session(1))
+                self.assertEqual(secure_store.list_accounts()[0]["password"], "")
+
+            secure_store.delete_session(1)
+            self.assertFalse(secure_store.has_session(1))
+            self.assertIsNone(secure_store.load_session(1))
+
+    def test_replace_accounts_drops_session_on_username_change_and_corrupt_key_rotates(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("XMU_ROLLCALL_MASTER_KEY", None)
+            (self.directory / "secret.key").write_bytes(b"not-a-valid-32-byte-key")
+            secure_store.upsert_account({"id": 1, "name": "Alice", "username": "u1", "password": "p1"})
+            secure_store.save_session(1, {"sid": "c1"})
+            self.assertEqual(secure_store.load_session(1), {"sid": "c1"})
+
+            # Keeping username preserves session; changing username clears stale session.
+            secure_store.replace_accounts([{"id": 1, "name": "Alice Renamed", "username": "u1", "password": "p1"}])
+            self.assertEqual(secure_store.load_session(1), {"sid": "c1"})
+            secure_store.replace_accounts([{"id": 1, "name": "Bob", "username": "u2", "password": "p2"}])
+            self.assertIsNone(secure_store.load_session(1))
+            self.assertEqual(secure_store.list_accounts()[0]["username"], "u2")
 
 
 if __name__ == "__main__":

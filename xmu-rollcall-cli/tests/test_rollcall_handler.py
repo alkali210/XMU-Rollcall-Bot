@@ -8,9 +8,9 @@ from rich.console import Console
 
 from xmu_rollcall import config, rollcall_handler as handler, tui, verify
 try:
-    from tests._helpers import rollcall
+    from tests._helpers import make_fake_push, rollcall
 except ImportError:
-    from _helpers import rollcall
+    from _helpers import make_fake_push, rollcall
 
 
 class AttendanceAndWaitingTests(unittest.TestCase):
@@ -136,11 +136,6 @@ class RollcallActivityTests(unittest.TestCase):
         self.console_patch.start()
         self.addCleanup(self.console_patch.stop)
 
-    def fake_push(self, code="0026"):
-        push = Mock()
-        push.is_discarded.return_value, push.get_code.return_value = False, code
-        return push
-
     def test_number_wait_and_confirmation_use_real_data_without_plain_output(self):
         session = Mock(headers={})
         session.put.return_value.status_code = 200
@@ -156,7 +151,7 @@ class RollcallActivityTests(unittest.TestCase):
                  patch.object(handler, "get_rollcall_settings", return_value={"wait_before_answer": "30%"}), \
                  patch.object(handler, "_fetch_attendance", side_effect=[None, (7, 60), (18, 60)]), \
                  patch.object(handler.time, "sleep"), patch("builtins.print") as plain:
-                result = handler.process_rollcalls({"rollcalls": [rollcall()]}, session, number_push=self.fake_push())
+                result = handler.process_rollcalls({"rollcalls": [rollcall()]}, session, number_push=make_fake_push())
                 plain.assert_not_called()
         self.assertEqual((len(result["rollcalls"]), session.put.call_args.kwargs["json"]["numberCode"]), (1, "0026"))
         self.assertTrue(any(s["state"] == "waiting" and s["signed"] is None for s in snapshots))
@@ -178,7 +173,7 @@ class RollcallActivityTests(unittest.TestCase):
                          patch.object(tui, "submission_shortcut", return_value=nullcontext(wait)), \
                          patch.object(tui, "log_and_print"), patch.object(verify.time, "sleep"):
                         data = {"rollcalls": [rollcall()]}
-                        self.assertEqual(handler.process_rollcalls(data, session, number_push=self.fake_push()), data)
+                        self.assertEqual(handler.process_rollcalls(data, session, number_push=make_fake_push()), data)
                     session.put.assert_called_once()
                     self.assertEqual(session.put.call_args.kwargs["json"]["numberCode"], "0026")
 
