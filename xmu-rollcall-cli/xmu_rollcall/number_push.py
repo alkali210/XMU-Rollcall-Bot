@@ -500,15 +500,25 @@ class NumberPush:
             return self._closed.is_set() or self._epoch != epoch
 
     def _apply_event(self, name: str, body, epoch: int) -> None:
-        if name not in {"number_rollcall_start", "instructor_stop_rollcall"} or not isinstance(body, dict):
+        if name not in {"number_rollcall_start", "instructor_stop_rollcall"}:
+            return
+        if not isinstance(body, dict):
+            logger.info("Number push ignored %s: non-dict payload", name)
             return
         cid = identifier(body.get("course_id"))
         rid = identifier(body.get("rollcall_id"))
         if cid is None or rid is None:
+            logger.info("Number push ignored %s: invalid course_id/rollcall_id", name)
             return
         key = (cid, rid)
         with self._lock:
-            if self._cancelled(epoch) or not self._authenticated or not self._course_allowed_locked(cid):
+            if self._cancelled(epoch):
+                return
+            if not self._authenticated:
+                logger.info("Number push ignored %s: listener not authenticated", name)
+                return
+            if not self._course_allowed_locked(cid):
+                logger.debug("Number push ignored %s: course outside configured scope", name)
                 return
             self._prune_locked()
             if name == "instructor_stop_rollcall":
@@ -517,7 +527,12 @@ class NumberPush:
                 self._wake.set()
                 return
             code = body.get("number_code")
-            if key in self._discarded or rid in self._discarded_rollcalls or not is_valid_number_code(code):
+            if key in self._discarded or rid in self._discarded_rollcalls:
+                logger.info("Number push ignored number_rollcall_start: rollcall already discarded")
+                return
+            if not is_valid_number_code(code):
+                kind = "null" if code is None else type(code).__name__
+                logger.info("Number push ignored number_rollcall_start: invalid number_code (%s)", kind)
                 return
             previous = self._candidates.get(key)
             observed = previous["observed"] if previous else self._clock()
@@ -571,6 +586,8 @@ class NumberPush:
             with self._lock:
                 send_protocol(self._connection, "3")
                 self._stats["pongs_sent"] += 1
+                pongs = self._stats["pongs_sent"]
+            logger.debug("Number push sent Engine.IO pong (total=%s)", pongs)
         elif packet == f"40{NAMESPACE}" or packet.startswith(f"40{NAMESPACE},"):
             with self._lock:
                 if not self._stats["namespace_connected"]:
@@ -590,6 +607,7 @@ class NumberPush:
             if not isinstance(event, list) or not event or not isinstance(event[0], str):
                 raise ValueError("InvalidEvent")
             if event[0] not in {"number_rollcall_start", "instructor_stop_rollcall"}:
+                logger.debug("Number push ignored Socket.IO event: %s", event[0])
                 return
             if len(event) != 2:
                 raise ValueError("InvalidEvent")
@@ -634,11 +652,12 @@ class NumberPush:
                 self._stats["stage"] = "rate_limited"
                 logger.warning("Number push rate limited (HTTP 429); backing off")
             else:
-                self._retry_until = max(self._retry_until, self._clock() + self._backoff)
+                delay = self._backoff
+                self._retry_until = max(self._retry_until, self._clock() + delay)
                 self._backoff = min(300, self._backoff * 2)
                 self._retry_mode = "network_backoff"
                 self._stats["stage"] = "network_backoff"
-                logger.debug("Number push disconnected (%s); retrying later", type(exc).__name__)
+                logger.info("Number push disconnected (%s); retrying in %ss", type(exc).__name__, delay)
 
     def _attempt(self, epoch: int) -> None:
         session = connection = secured = None
@@ -709,6 +728,10 @@ class NumberPush:
 
             proxy_options = _resolve_websocket_proxy(
                 session, f"{network.BASE_URL}/socket.io/"
+            )
+            logger.debug(
+                "Number push connecting WebSocket via %s",
+                "proxy" if proxy_options else "direct",
             )
             if proxy_options:
                 connection = websocket.WebSocket(sslopt={"context": _tls_context()})

@@ -28,13 +28,17 @@ logger = logging.getLogger(__name__)
 
 
 @click.group(invoke_without_command=True)
+@click.option("--debug", is_flag=True, help="启用 DEBUG 级别日志以排查问题")
 @click.pass_context
-def cli(ctx):
-    log_file = setup_logging()
+def cli(ctx, debug=False):
+    log_file = setup_logging(debug=debug)
     ctx.ensure_object(dict)
     ctx.obj["log_file"] = log_file
+    ctx.obj["debug"] = debug
     command_name = ctx.invoked_subcommand or "interactive"
     logger.info("CLI invoked: %s", command_name)
+    if logging.getLogger().isEnabledFor(logging.DEBUG):
+        logger.debug("Debug logging enabled; log_file=%s", log_file)
     if ctx.invoked_subcommand is None:
         interactive_menu(ctx)
 

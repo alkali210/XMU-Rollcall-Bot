@@ -56,6 +56,13 @@ def send_code(in_session, rollcall_id, before_submit=None, number_push=None, cou
 
     number_code = number_push.get_code(rollcall_id, course_id)
     if not is_valid_number_code(number_code):
+        push_status = number_push.status() if hasattr(number_push, "status") else None
+        logger.info(
+            "No push number code matched: rollcall_id=%s has_course_id=%s push_status=%s",
+            rollcall_id,
+            course_id is not None,
+            push_status if isinstance(push_status, dict) else None,
+        )
         t01 = time.time()
         print(f"No valid number code received from push notification yet.\nTime: {t01 - t00:.2f} s.")
         return False

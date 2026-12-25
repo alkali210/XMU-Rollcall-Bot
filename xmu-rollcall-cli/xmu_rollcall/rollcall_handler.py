@@ -61,8 +61,10 @@ def _fetch_attendance(session, rollcall_id):
         if resp.status_code == 200:
             students = _extract_student_rollcalls(resp.json())
             if not students or any(not isinstance(student, dict) for student in students):
+                logger.debug("Attendance list empty or malformed for rollcall_id=%s", rollcall_id)
                 return None
             return _count_signed_students(students), len(students)
+        logger.debug("Attendance query returned HTTP %s for rollcall_id=%s", resp.status_code, rollcall_id)
     except Exception as exc:
         if is_retryable(exc):
             raise

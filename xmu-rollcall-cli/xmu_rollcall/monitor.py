@@ -301,6 +301,12 @@ def start_monitor(account):
                     response.raise_for_status()
                     data = response.json()
                     query_count += 1
+                    logger.debug(
+                        "Polled rollcalls: count=%s query=%s woke=%s",
+                        len(data.get("rollcalls") or []),
+                        query_count,
+                        woke,
+                    )
 
                     if recovering:
                         logger.info("Network recovered; monitoring resumed")

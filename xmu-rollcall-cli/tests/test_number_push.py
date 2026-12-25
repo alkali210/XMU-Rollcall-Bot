@@ -92,6 +92,28 @@ class NumberPushUnitTests(unittest.TestCase):
             self.push.handle_packet(pkt)
         self.assertEqual(self.push.status()["candidate_count"], 0)
 
+    def test_diagnostic_logs_for_invalid_code_disconnect_and_unmatched_lookup(self):
+        self.authenticate()
+        with self.assertLogs("xmu_rollcall.number_push", level="DEBUG") as push_logs:
+            self.push.handle_packet(self.packet(body={"course_id": 7, "rollcall_id": 42, "number_code": None}))
+            self.push.handle_packet(self.packet(body={"course_id": 7, "rollcall_id": 42, "number_code": 1234}))
+            self.push.handle_packet(self.packet("entered_time_table"))
+            self.push._failure(ConnectionError("SECRET_SOCKET_ERR"))
+        joined = "\n".join(push_logs.output)
+        self.assertIn("invalid number_code (null)", joined)
+        self.assertIn("invalid number_code (int)", joined)
+        self.assertIn("entered_time_table", joined)
+        self.assertIn("retrying in 30s", joined)
+        self.assertNotIn("1234", joined)
+        self.assertNotIn("SECRET_SOCKET_ERR", joined)
+
+        with patch.object(verify.tui, "log_and_print"), \
+             self.assertLogs("xmu_rollcall.verify", level="INFO") as verify_logs:
+            self.assertFalse(verify.send_code(Mock(headers={}), 42, number_push=self.push, course_id=7))
+        self.assertIn("rollcall_id=42", verify_logs.output[0])
+        self.assertIn("has_course_id=True", verify_logs.output[0])
+        self.assertIn("push_status=", verify_logs.output[0])
+
     def test_duplicate_json_keys_and_invalid_constants_rejected(self):
         self.authenticate()
         for body in (

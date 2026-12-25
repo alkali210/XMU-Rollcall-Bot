@@ -1,4 +1,5 @@
 import logging
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -94,6 +95,38 @@ class LoggingConfigTests(unittest.TestCase):
             self.assertNotIn("\x1b[", text)
             own_handlers[0].close()
             self.root.handlers = self.old_handlers
+
+    def test_log_level_resolution_cli_debug_and_preserve_across_reinit(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(logging_config.LOG_LEVEL_ENV, None)
+            self.assertEqual(logging_config.resolve_log_level(), logging.INFO)
+            os.environ[logging_config.LOG_LEVEL_ENV] = "debug"
+            self.assertEqual(logging_config.resolve_log_level(), logging.DEBUG)
+            os.environ[logging_config.LOG_LEVEL_ENV] = "not-a-level"
+            self.assertEqual(logging_config.resolve_log_level(), logging.INFO)
+            self.assertEqual(logging_config.resolve_log_level(debug=True), logging.DEBUG)
+
+        with tempfile.TemporaryDirectory() as directory:
+            log_file = Path(directory) / "xmu_rollcall.log"
+            logging_config.setup_logging(log_file=log_file, debug=True)
+            # Parameterless call (like monitor.start_monitor) must preserve DEBUG level.
+            returned = logging_config.setup_logging()
+            self.assertEqual(returned, log_file)
+            self.assertEqual(self.root.level, logging.DEBUG)
+            self.assertEqual(logging.getLogger("urllib3").level, logging.WARNING)
+            logging.getLogger("xmu_rollcall.probe").debug("trace-line")
+            own_handlers = [h for h in self.root.handlers if getattr(h, "_xmu_rollcall_handler", False)]
+            own_handlers[0].flush()
+            self.assertIn("trace-line", log_file.read_text(encoding="utf-8"))
+            own_handlers[0].close()
+            self.root.handlers = self.old_handlers
+
+        available = updates.UpdateInfo("aaa111", 0, "3.5.3", None, "https://example.invalid/r", False)
+        with patch.object(cli, "setup_logging") as setup_mock, \
+             patch.object(cli, "check_updates", return_value=available):
+            result = CliRunner().invoke(cli.cli, ["--debug", "check"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        setup_mock.assert_called_once_with(debug=True)
 
 
 if __name__ == "__main__":
