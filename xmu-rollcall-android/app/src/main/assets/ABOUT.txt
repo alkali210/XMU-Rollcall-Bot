@@ -1,0 +1,10 @@
+课点签到 1.0.0 · 非官方 Android 移植版
+上游 https://github.com/alkali210/XMU-Rollcall-Bot
+版本 97e708b7b649d287587ab4e3ef882fc0853a3a24
+上游与数字推送协议的 MIT 许可见 LICENSE、THIRD_PARTY_LICENSES。
+Android 客户端使用 OkHttp 4.12.0 和 Okio 3.6.0 (Square, Inc.)、Kotlin 标准库 1.9.22 及 JetBrains annotations 13.0 (JetBrains s.r.o.)。Apache 许可见 APACHE-2.0.txt。
+Note that publicsuffixes.gz is compiled from The Public Suffix List:
+https://publicsuffix.org/list/public_suffix_list.dat
+
+It is subject to the terms of the Mozilla Public License, v. 2.0:
+https://mozilla.org/MPL/2.0/

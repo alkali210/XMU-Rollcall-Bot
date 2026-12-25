@@ -21,6 +21,10 @@ Based on version 3.4.1 of [KrsMt-0113/XMU-Rollcall-Bot](https://github.com/KrsMt
 
 ## Installation
 
+### Experimental Android client
+
+For Android 8.0 and later, see the [native Android client and build instructions](xmu-rollcall-android/README.md) (in Chinese).
+
 ### Pip
 
 ```bash
