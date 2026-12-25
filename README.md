@@ -20,6 +20,10 @@
 
 ## 安装
 
+### Android 客户端（实验性）
+
+Android 8.0 及以上可使用独立的原生客户端。请参阅 [Android 构建、登录与测试说明](xmu-rollcall-android/README.md)。
+
 ### Pip
 
 ```bash
