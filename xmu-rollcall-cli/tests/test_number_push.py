@@ -303,6 +303,30 @@ class NumberPushUnitTests(unittest.TestCase):
         self.assertTrue(bad_push.status()["auth_refresh_required"])
         bad_push.close()
 
+    def test_refresh_session_replaces_provider_and_recovers_after_auth_required(self):
+        stale_session, _, _ = self.fake_transport(profile_id=81, status=302)
+        fresh_session, _, ws = self.fake_transport(profile_id=81, status=200)
+        packets = iter(['0{"sid":"PRIVATE_SID_TEST"}', f"40{np.NAMESPACE},", self.packet(), ""])
+        ws.recv.side_effect = lambda: next(packets)
+
+        stale_provider = Mock(return_value=stale_session)
+        fresh_provider = Mock(return_value=fresh_session)
+        self.push._provider = stale_provider
+        self.push._attempt(self.push._epoch)
+        self.assertTrue(self.push.status()["auth_refresh_required"])
+        stale_provider.assert_called_once()
+
+        self.push.refresh_session(session_provider=fresh_provider)
+        self.assertFalse(self.push.status()["auth_refresh_required"])
+        self.assertEqual(self.push.status()["stage"], "refreshing_session")
+        with patch.object(np.websocket, "WebSocket", return_value=ws), patch.object(
+            np, "ipv4_tls_connect", return_value=MagicMock()
+        ):
+            self.push._attempt(self.push._epoch)
+        stale_provider.assert_called_once()
+        fresh_provider.assert_called_once()
+        self.assertEqual(self.push.get_code(42, 7), "0123")
+
 
 class NumberPushIntegrationTests(unittest.TestCase):
     def seeded_push(self, rollcall_id=42, course_id=7, code="0026"):
@@ -382,6 +406,129 @@ class NumberPushIntegrationTests(unittest.TestCase):
         fake_push.close.assert_called_once()
         res.handler.assert_called_once()
         self.assertIs(res.handler.call_args.kwargs["number_push"], fake_push)
+
+    def test_monitor_refreshes_session_when_push_requires_auth(self):
+        stale_session = Mock()
+        fresh_session = Mock()
+        fresh_session.cookies = requests.cookies.RequestsCookieJar()
+        fresh_session.cookies.set("session", "FRESH_COOKIE", domain=np.HOST)
+        fresh_session.get.side_effect = [make_response({"rollcalls": []}), KeyboardInterrupt()]
+
+        auth_state, captured = {"required": True}, {}
+        fake_push = Mock()
+        fake_push.status.side_effect = lambda: (
+            {"namespace_connected": False, "auth_refresh_required": True, "stage": "waiting_session_refresh", "retry_seconds": 0}
+            if auth_state["required"]
+            else {"namespace_connected": True, "auth_refresh_required": False, "stage": "observing", "retry_seconds": 0}
+        )
+
+        def on_refresh(**kwargs):
+            auth_state["required"] = False
+            captured["provider"] = kwargs["session_provider"]
+
+        fake_push.refresh_session.side_effect = on_refresh
+
+        res = run_monitor(
+            self,
+            session=stale_session,
+            interval=10,
+            verify_session={"id": 81, "name": "Test"},
+            xmulogin=fresh_session,
+            number_push=fake_push,
+        )
+        self.assertEqual(res.code, 0)
+        res.login.assert_called_once_with(type=3, username="test", password="unused")
+        res.save.assert_called_once_with(fresh_session, 1)
+        stale_session.close.assert_called_once()
+        stale_session.get.assert_not_called()
+        self.assertEqual(fresh_session.get.call_count, 2)
+        fake_push.refresh_session.assert_called_once()
+        cloned = captured["provider"]()
+        self.assertEqual(cloned.cookies.get("session"), "FRESH_COOKIE")
+        cloned.close()
+
+    def test_monitor_respects_cooldown_when_push_session_refresh_fails(self):
+        from xmu_rollcall import monitor
+
+        initial_session = Mock()
+        initial_session.get.return_value = make_response({"rollcalls": []})
+        fresh_session = Mock()
+        fresh_session.cookies = requests.cookies.RequestsCookieJar()
+        fresh_session.cookies.set("session", "RECOVERED_COOKIE", domain=np.HOST)
+
+        auth_state = {"required": True}
+        fake_push = Mock()
+        fake_push.status.side_effect = lambda: (
+            {"namespace_connected": False, "auth_refresh_required": True, "stage": "waiting_session_refresh", "retry_seconds": 0}
+            if auth_state["required"]
+            else {"namespace_connected": True, "auth_refresh_required": False, "stage": "observing", "retry_seconds": 0}
+        )
+        fake_push.refresh_session.side_effect = lambda **_: auth_state.__setitem__("required", False)
+
+        login_calls = []
+        counts_per_tick = []
+
+        def fake_login(**kwargs):
+            login_calls.append(kwargs)
+            if len(login_calls) == 1:
+                raise requests.Timeout("cas temporarily unavailable")
+            return fresh_session
+
+        def step_sleep(seconds):
+            if seconds == 0.1:
+                counts_per_tick.append(len(login_calls))
+                if len(counts_per_tick) >= 5:
+                    raise KeyboardInterrupt()
+
+        with patch.object(monitor, "PUSH_AUTH_REFRESH_COOLDOWN", 0.25), \
+             patch.object(monitor, "xmulogin", side_effect=fake_login), \
+             patch.object(monitor, "save_session") as save_mock:
+            res = run_monitor(
+                self,
+                session=initial_session,
+                interval=60,
+                verify_session={"id": 81, "name": "Test"},
+                number_push=fake_push,
+                sleep_side_effect=step_sleep,
+            )
+
+        self.assertEqual(res.code, 0)
+        # Tick 1 fails login; ticks 2-3 (+0.1s, +0.2s) stay in cooldown; tick 4 (+0.3s) retries and recovers.
+        self.assertEqual(counts_per_tick, [0, 1, 1, 1, 2])
+        self.assertEqual(len(login_calls), 2)
+        save_mock.assert_called_once_with(fresh_session, 1)
+        fake_push.refresh_session.assert_called_once()
+        initial_session.close.assert_called_once()
+
+    def test_refresh_push_session_captures_and_sanitizes_xmulogin_output(self):
+        import contextlib
+        import io
+        import sys
+        from xmu_rollcall import monitor
+
+        account = {"id": 1, "username": "20260001", "password": "SUPER_SECRET_PASSWORD"}
+        current_session, fake_push = Mock(), Mock()
+
+        def noisy_failed_login(**_):
+            print("数字化教学平台登录失败: KeyError('location') for 20260001 SUPER_SECRET_PASSWORD ?code=OAUTH_CODE_123")
+            print("proxy http://puser:ppass@127.0.0.1:7890", file=sys.stderr)
+            return None
+
+        outer_out, outer_err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(outer_out), contextlib.redirect_stderr(outer_err), \
+             patch.object(monitor, "xmulogin", side_effect=noisy_failed_login), \
+             patch.object(monitor.logger, "warning") as warn_mock:
+            session_after, ok = monitor._refresh_push_session(account, current_session, fake_push)
+
+        self.assertFalse(ok)
+        self.assertIs(session_after, current_session)
+        self.assertEqual((outer_out.getvalue(), outer_err.getvalue()), ("", ""))
+        fake_push.refresh_session.assert_not_called()
+        warn_mock.assert_called_once()
+        logged = warn_mock.call_args.args[0] % warn_mock.call_args.args[1:]
+        self.assertIn("数字化教学平台登录失败", logged)
+        for secret in ("20260001", "SUPER_SECRET_PASSWORD", "OAUTH_CODE_123", "puser", "ppass"):
+            self.assertNotIn(secret, logged)
 
 
 if __name__ == "__main__":

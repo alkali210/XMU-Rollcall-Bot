@@ -359,10 +359,12 @@ class NumberPush:
             except Exception:
                 pass
 
-    def refresh_session(self, expected_student_id=None) -> None:
+    def refresh_session(self, expected_student_id=None, session_provider=None) -> None:
         """Invalidate the current connection and reconnect with refreshed cookies."""
         with self._lock:
             self._epoch += 1
+            if session_provider is not None:
+                self._provider = session_provider
             if expected_student_id is not None:
                 self._expected_student_id = identifier(expected_student_id)
             self._authenticated = False
@@ -646,12 +648,13 @@ class NumberPush:
             with self._lock:
                 if self._cancelled(epoch):
                     raise Reconnect()
+                provider = self._provider
                 self._stats.update(
                     stage="validating_profile",
                     attempts=self._stats["attempts"] + 1,
                     profile_http_status=None,
                 )
-            session = self._provider()
+            session = provider()
             if session is None:
                 raise AuthRequired()
             session.verify = True

@@ -1,3 +1,6 @@
+import contextlib
+import io
+import re
 import time
 import sys
 import threading
@@ -17,6 +20,7 @@ from .tui import Colors
 logger = logging.getLogger(__name__)
 
 interval = DEFAULT_INTERVAL
+PUSH_AUTH_REFRESH_COOLDOWN = 300
 
 
 def _load_monitor_settings():
@@ -67,6 +71,83 @@ def _create_number_push(session, profile=None, wake_event=None):
         wake_event=wake_event,
         expected_student_id=expected_student_id,
     )
+
+
+def _summarize_login_output(text, username="", password="", max_length=240):
+    """Return a single-line sanitized summary of captured xmulogin output."""
+    summary = " ".join(str(text or "").split())
+    if not summary:
+        return ""
+    for secret in (password, username):
+        if secret:
+            summary = summary.replace(str(secret), "[REDACTED]")
+    summary = re.sub(
+        r"(?i)([?&](?:code|access_token|ticket|password|token)=)[^&\s]+",
+        r"\1[REDACTED]",
+        summary,
+    )
+    summary = re.sub(
+        r"(https?://)([^:@/\s]+):([^@/\s]+)@",
+        r"\1[REDACTED]:[REDACTED]@",
+        summary,
+    )
+    if len(summary) > max_length:
+        return summary[:max_length] + "..."
+    return summary
+
+
+def _refresh_push_session(account, current_session, number_push):
+    """Re-login via CAS and update both monitor and push sessions."""
+    username = account["username"]
+    password = account["password"]
+    account_id = account.get("id", 1)
+    logger.info("Number push requested session refresh; attempting re-login")
+    captured = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
+            refreshed = xmulogin(type=3, username=username, password=password)
+    except KeyboardInterrupt:
+        raise
+    except Exception as exc:
+        detail = _summarize_login_output(captured.getvalue(), username, password)
+        if detail:
+            logger.warning(
+                "Session refresh for number push failed (%s: %s); will retry in %ss",
+                type(exc).__name__,
+                detail,
+                PUSH_AUTH_REFRESH_COOLDOWN,
+            )
+        else:
+            logger.warning(
+                "Session refresh for number push failed (%s); will retry in %ss",
+                type(exc).__name__,
+                PUSH_AUTH_REFRESH_COOLDOWN,
+            )
+        return current_session, False
+    if not refreshed:
+        detail = _summarize_login_output(captured.getvalue(), username, password)
+        if detail:
+            logger.warning(
+                "Session refresh for number push returned no session (%s); will retry in %ss",
+                detail,
+                PUSH_AUTH_REFRESH_COOLDOWN,
+            )
+        else:
+            logger.warning(
+                "Session refresh for number push returned no session; will retry in %ss",
+                PUSH_AUTH_REFRESH_COOLDOWN,
+            )
+        return current_session, False
+    save_session(refreshed, account_id)
+    number_push.refresh_session(
+        session_provider=lambda s=refreshed: clone_session_cookies(s)
+    )
+    try:
+        current_session.close()
+    except Exception:
+        pass
+    logger.info("Session refreshed for monitor and number push")
+    return refreshed, True
 
 
 def monitor_dashboard(name, start_time, query_count, push_status=None):
@@ -169,6 +250,7 @@ def start_monitor(account):
     live.start(refresh=True)
     last_display_second = -1
     _last_query_time = -interval # 进入循环时立即查询一次
+    last_push_auth_refresh = None
     retry_delay = RETRY_INITIAL_DELAY
     retries = 0
     recovering = False
@@ -182,11 +264,31 @@ def start_monitor(account):
 
             try:
                 current_time = time.time()
-
                 elapsed = int(current_time - start_time)
+                push_status = current_push_status()
+
+                if (
+                    not recovering
+                    and number_push is not None
+                    and isinstance(push_status, dict)
+                    and push_status.get("auth_refresh_required")
+                    and (
+                        last_push_auth_refresh is None
+                        or current_time - last_push_auth_refresh >= PUSH_AUTH_REFRESH_COOLDOWN
+                    )
+                ):
+                    last_push_auth_refresh = current_time
+                    session, _ = _refresh_push_session(account, session, number_push)
+                    push_status = current_push_status()
+                    live.update(
+                        monitor_dashboard(ACCOUNT_NAME, start_time, query_count, push_status),
+                        refresh=True,
+                    )
+                    last_display_second = elapsed
+
                 if not recovering and elapsed != last_display_second:
                     last_display_second = elapsed
-                    live.update(monitor_dashboard(ACCOUNT_NAME, start_time, query_count, current_push_status()), refresh=True)
+                    live.update(monitor_dashboard(ACCOUNT_NAME, start_time, query_count, push_status), refresh=True)
 
                 woke = push_wake.is_set() and not recovering
                 if woke:
