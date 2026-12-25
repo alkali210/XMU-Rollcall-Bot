@@ -60,6 +60,7 @@ xmu-rollcall         # open the interactive menu
 xmu-rollcall config  # configure your account. support multiple accounts
 xmu-rollcall switch  # switch between accounts
 xmu-rollcall start   # start the monitor
+xmu-rollcall --debug <commands> # start with DEBUG logging
 xmu-rollcall refresh # refresh login status
 xmu-rollcall check   # check for updates
 xmu-rollcall radar [options] [coordinates] # submit a known radar location
@@ -78,7 +79,7 @@ xmu-rollcall radar --latitude <lat> --longitude <lon> [--account-id <id>] [--rol
 
 `refresh` clears the current account's saved login session; the next monitoring run logs in again. The monitor shows the current time, uptime, query count, polling interval, and number push connection status. Pressing `Ctrl+C` clears the screen and displays exit statistics.
 
-Logs are stored as `xmu_rollcall.log` in the configuration directory.
+Logs are stored as `xmu_rollcall.log` in the configuration directory (default level: `INFO`). Pass `--debug` before a subcommand (e.g. `xmu-rollcall --debug start`) or set `XMU_ROLLCALL_LOG_LEVEL=DEBUG` to enable detailed diagnostic logging.
 
 > Automatic QR code rollcalls remain unsupported and pause monitoring for 5 minutes. Radar coordinate calculation is no longer used; known locations can be submitted automatically.
 

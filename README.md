@@ -56,6 +56,7 @@ uv sync
 xmu-rollcall config  # 配置
 xmu-rollcall switch  # 切换账号
 xmu-rollcall start [--id <id>]  # 启动监控
+xmu-rollcall --debug <commands>      # 以 DEBUG 日志启动
 xmu-rollcall refresh # 刷新登录状态
 xmu-rollcall check   # 检查更新
 xmu-rollcall radar [options] [coordinates] # 提交已知雷达签到坐标
@@ -66,7 +67,7 @@ xmu-rollcall --help  # 查看帮助
 
 在交互界面中，可以随时按 `Ctrl+C` 退出或者回到主菜单。
 
-日志文件位于配置目录内的 `xmu_rollcall.log`。
+日志文件位于配置目录内的 `xmu_rollcall.log`。排查问题时可使用 `xmu-rollcall --debug start` 或设置环境变量 `XMU_ROLLCALL_LOG_LEVEL=DEBUG` 开启详细日志。
 
 数字签到通过实时推送获取数字码，需在签到发起时保持监控运行。
 
