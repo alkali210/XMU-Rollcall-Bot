@@ -2,8 +2,6 @@
 
 [English](README-en.md) | **简体中文**
 
-> 本项目 fork 自 [KrsMt-0113/XMU-Rollcall-Bot](https://github.com/KrsMt-0113/XMU-Rollcall-Bot)
-
 厦门大学（Tronclass）自动签到程序，**仅供学习研究使用**
 
 ## 概览
@@ -143,3 +141,15 @@ xmu-rollcall radar --latitude <lat> --longitude <lon> [--account-id <id>] [--rol
 ```
 
 每次处理雷达签到会重新读取列表依次尝试，全部失败再提示手动处理。雷达签到和数字签到共用等待设置。
+
+## 相关项目
+
+- [123454jij/XMU-Rollcall-Android](https://github.com/123454jij/XMU-Rollcall-Android): 独立的 Android 客户端
+
+## 许可证及致谢
+
+[MIT](LICENSE)，第三方许可证见 [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)。
+
+此仓库建立于以下项目之上，在此致谢：
+- [KrsMt-0113/XMU-Rollcall-Bot](https://github.com/KrsMt-0113/XMU-Rollcall-Bot): 此仓库的直接上游，基于其 3.4.1 版本开发
+- [spicysuimai/XMU-AC](https://github.com/spicysuimai/XMU-AC): 数字码推送实现思路参考
